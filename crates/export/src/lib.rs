@@ -260,15 +260,68 @@ impl ExporterBuilder {
             reserved_encoder_path,
         } = prepare_output(&output_path, self.reserved_output, eligible)?;
 
-        let render_constants = Arc::new(
+        let user_cancellation = cancellation.clone();
+        let audio_cancellation = if stream_audio {
+            cancellation.map(ExportAudioCancellation::new)
+        } else {
+            None
+        };
+        let render_constants_task = async {
             RenderVideoConstants::new(
                 &recordings.segments,
                 recording_meta.clone(),
                 studio_meta.clone(),
             )
             .await
-            .map_err(Error::RendererSetup)?,
-        );
+            .map_err(Error::RendererSetup)
+        };
+        let media_task = async {
+            let loaded = if let Some(control) = &audio_cancellation {
+                let recording = recording_meta.clone();
+                let studio = studio_meta.clone();
+                let cancellation = control.user.clone();
+                let abort = control.stop.clone();
+                let preparation = tokio::task::spawn_blocking(move || {
+                    ExportAudioPreparation::open(&recording, &studio, cancellation, abort)
+                });
+                let segments = cap_editor::create_segments_without_audio(
+                    &recording_meta,
+                    studio_meta,
+                    self.force_ffmpeg_decoder,
+                )
+                .await;
+                let (segments, audio) =
+                    finish_audio_preparation(segments, preparation, &control.stop).await?;
+                (segments, Some(audio))
+            } else if !include_audio {
+                let segments = cap_editor::create_segments_without_audio(
+                    &recording_meta,
+                    studio_meta,
+                    self.force_ffmpeg_decoder,
+                )
+                .await
+                .map_err(Error::MediaLoad)?;
+                (segments, None)
+            } else {
+                let segments = cap_editor::create_segments(
+                    &recording_meta,
+                    studio_meta,
+                    self.force_ffmpeg_decoder,
+                )
+                .await
+                .map_err(Error::MediaLoad)?;
+                for segment in &segments {
+                    segment.audio.get().await.map_err(Error::MediaLoad)?;
+                    segment.system_audio.get().await.map_err(Error::MediaLoad)?;
+                }
+                (segments, None)
+            };
+            Ok::<_, Error>(loaded)
+        };
+
+        let (render_constants, media) = tokio::join!(render_constants_task, media_task);
+        let render_constants = Arc::new(render_constants?);
+        let (segments, streaming_audio) = media?;
         if studio_meta.is_audio_only()
             && project_config
                 .audio_visuals
@@ -278,58 +331,11 @@ impl ExporterBuilder {
             let levels = Box::pin(load_audio_levels(
                 recording_meta.clone(),
                 studio_meta.clone(),
-                cancellation.clone().unwrap_or_default(),
+                user_cancellation.clone().unwrap_or_default(),
             ))
             .await?;
             render_constants.set_audio_levels(Some(Arc::new(levels)));
         }
-
-        let user_cancellation = cancellation.clone();
-        let audio_cancellation = if stream_audio {
-            cancellation.map(ExportAudioCancellation::new)
-        } else {
-            None
-        };
-        let (segments, streaming_audio) = if let Some(control) = &audio_cancellation {
-            let recording = recording_meta.clone();
-            let studio = studio_meta.clone();
-            let cancellation = control.user.clone();
-            let abort = control.stop.clone();
-            let preparation = tokio::task::spawn_blocking(move || {
-                ExportAudioPreparation::open(&recording, &studio, cancellation, abort)
-            });
-            let segments = cap_editor::create_segments_without_audio(
-                &recording_meta,
-                studio_meta,
-                self.force_ffmpeg_decoder,
-            )
-            .await;
-            let (segments, audio) =
-                finish_audio_preparation(segments, preparation, &control.stop).await?;
-            (segments, Some(audio))
-        } else if !include_audio {
-            let segments = cap_editor::create_segments_without_audio(
-                &recording_meta,
-                studio_meta,
-                self.force_ffmpeg_decoder,
-            )
-            .await
-            .map_err(Error::MediaLoad)?;
-            (segments, None)
-        } else {
-            let segments = cap_editor::create_segments(
-                &recording_meta,
-                studio_meta,
-                self.force_ffmpeg_decoder,
-            )
-            .await
-            .map_err(Error::MediaLoad)?;
-            for segment in &segments {
-                segment.audio.get().await.map_err(Error::MediaLoad)?;
-                segment.system_audio.get().await.map_err(Error::MediaLoad)?;
-            }
-            (segments, None)
-        };
 
         if reads_recordings_forward(&project_config) {
             for segment in &segments {
