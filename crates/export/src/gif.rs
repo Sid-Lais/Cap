@@ -35,6 +35,12 @@ impl Default for GifExportSettings {
     }
 }
 
+fn gif_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get() / 2)
+        .clamp(1, 4)
+}
+
 impl GifExportSettings {
     pub async fn export(
         self,
@@ -119,12 +125,14 @@ impl GifExportSettings {
             .as_deref()
             .or_else(|| temporary_output.as_deref().map(AsRef::as_ref))
             .unwrap_or(&gif_output_path);
-        let gif_encoder = cap_enc_gif::GifEncoderWrapper::new_with_quality(
+        let gif_encoder = cap_enc_gif::ParallelGifEncoder::new(
             encoder_path,
             output_size.0,
             output_size.1,
             fps,
             quality,
+            gif_worker_count(),
+            cap_enc_gif::DEFAULT_CHUNK_FRAMES,
         )
         .map_err(|e| format!("Failed to create GIF encoder: {e}"))?;
 

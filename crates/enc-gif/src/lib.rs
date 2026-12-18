@@ -1,3 +1,6 @@
+mod concat;
+pub use concat::{DEFAULT_CHUNK_FRAMES, ParallelGifEncoder};
+
 use gifski::{Collector, Repeat, Settings};
 use rgb::RGBA8;
 use std::fs::File;
