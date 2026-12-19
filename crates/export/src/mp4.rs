@@ -519,14 +519,21 @@ impl Mp4ExportSettings {
             let _temporary_output_guard = encoder_temporary_output;
             trace!("Creating MP4File encoder (NV12 path)");
 
+            let receive_first_frame = || {
+                let frame = frame_rx.recv().ok();
+                if encoder_cancellation.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) || encoder_user_cancellation.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                    return Err(Mp4PipelineError::Interrupted);
+                }
+                Ok(frame)
+            };
             // The encoder's input mode has to match what the renderer actually
             // produces, so the first frame decides: IOSurface frames open
             // VideoToolbox for zero-copy hardware input (falling back to
             // software frames if that fails), CPU frames keep today's path.
-            let first_frame = frame_rx.recv().ok();
-            if encoder_cancellation.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) || encoder_user_cancellation.as_ref().is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
-                return Err(Mp4PipelineError::Interrupted);
-            }
+            // Windows encoders take CPU frames only, so they open while the
+            // first frame renders.
+            #[cfg(not(windows))]
+            let first_frame = receive_first_frame()?;
             #[cfg(target_os = "macos")]
             let want_hw_input = !self.optimize_filesize
                 && !software_encoder
@@ -602,6 +609,8 @@ impl Mp4ExportSettings {
             if let Some(timing) = &sample_timing {
                 encoder.video_mut().set_packet_stats(timing.packet_stats());
             }
+            #[cfg(windows)]
+            let first_frame = receive_first_frame()?;
 
             let hardware_video = encoder.video().is_hardware();
             // The injected failure stands in for a hardware encoder's.
